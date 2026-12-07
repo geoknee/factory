@@ -9,51 +9,47 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
+        variant: [none, current, current+sysctl, sysctl-only, unload-distro+current]
     runs-on: ${{ matrix.os }}
     steps:
-      - name: Diagnostics
-        run: |
-          set -x
-          cat /etc/os-release | head -3
-          uname -r
-          command -v bwrap || true
-          readlink -f "$(command -v bwrap)" || true
-          ls -l "$(command -v bwrap)" || true
-          dpkg -S "$(readlink -f "$(command -v bwrap)")" || true
-          bwrap --version || true
-          sysctl kernel.apparmor_restrict_unprivileged_userns kernel.unprivileged_userns_clone user.max_user_namespaces || true
-          ls /etc/apparmor.d/ | grep -i -E 'bwrap|unpriv|userns' || true
-          for f in /etc/apparmor.d/*bwrap* /etc/apparmor.d/unprivileged_userns; do [ -f "$f" ] && { echo "== $f"; cat "$f"; }; done
-          sudo aa-status 2>&1 | grep -i -E 'bwrap|userns|profiles are' || true
-          apparmor_parser --version | head -1 || true
-      - name: Current factory step (reproduce)
-        continue-on-error: true
+      - name: Setup variant
+        env:
+          VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
-          command -v bwrap >/dev/null 2>&1 || sudo apt-get install -y --no-install-recommends bubblewrap
-          sudo tee /etc/apparmor.d/local-bwrap <<"EOF"
+          command -v bwrap >/dev/null 2>&1 || sudo apt-get install -y --no-install-recommends bubblewrap >/dev/null
+          local_profile() {
+            sudo tee /etc/apparmor.d/local-bwrap >/dev/null <<"EOF"
           abi <abi/4.0>,
           include <tunables/global>
 
           profile local-bwrap /usr/bin/bwrap flags=(unconfined) {
             userns,
-            # Site-specific additions and overrides. See local/README for details.
             include if exists <local/bwrap>
           }
           EOF
-          sudo systemctl reload apparmor
-          sudo aa-status 2>&1 | grep -i bwrap || echo "local-bwrap not loaded"
-          bwrap --unshare-user --bind / / true && echo "CURRENT STEP: PASS"
-      - name: Candidate A - load profile with apparmor_parser
+            sudo systemctl reload apparmor
+          }
+          case "$VARIANT" in
+            none) ;;
+            current) local_profile ;;
+            current+sysctl) local_profile; sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 ;;
+            sysctl-only) sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 ;;
+            unload-distro+current)
+              if [ -f /etc/apparmor.d/bwrap-userns-restrict ]; then
+                sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+                sudo ln -sf /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/
+              fi
+              local_profile ;;
+          esac
+          sudo aa-status 2>&1 | grep -E '^\s+(bwrap|unpriv_bwrap|local-bwrap)$' || true
+      - name: Test simple
+        continue-on-error: true
+        run: bwrap --unshare-user --bind / / true && echo "SIMPLE: PASS"
+      - name: Test melange-like (root in userns, chown, mount, pid ns)
         continue-on-error: true
         run: |
-          set -euo pipefail
-          sudo apparmor_parser -r -W /etc/apparmor.d/local-bwrap
-          sudo aa-status 2>&1 | grep -i bwrap || echo "local-bwrap not loaded"
-          bwrap --unshare-user --bind / / true && echo "CANDIDATE A: PASS"
-      - name: Candidate B - disable restriction sysctl
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          bwrap --unshare-user --bind / / true && echo "CANDIDATE B: PASS"
+          bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --die-with-parent \
+            --bind / / --dev /dev --proc /proc --tmpfs /tmp \
+            sh -c 'id -u; touch /tmp/x && chown 1:1 /tmp/x && mkdir /tmp/m && mount -t tmpfs none /tmp/m 2>/dev/null; echo CHOWN_OK' \
+            && echo "MELANGE-LIKE: PASS"
