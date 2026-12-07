@@ -1,0 +1,59 @@
+name: bwrap-probe
+on:
+  push:
+    branches: [bwrap-probe]
+  workflow_dispatch:
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Diagnostics
+        run: |
+          set -x
+          cat /etc/os-release | head -3
+          uname -r
+          command -v bwrap || true
+          readlink -f "$(command -v bwrap)" || true
+          ls -l "$(command -v bwrap)" || true
+          dpkg -S "$(readlink -f "$(command -v bwrap)")" || true
+          bwrap --version || true
+          sysctl kernel.apparmor_restrict_unprivileged_userns kernel.unprivileged_userns_clone user.max_user_namespaces || true
+          ls /etc/apparmor.d/ | grep -i -E 'bwrap|unpriv|userns' || true
+          for f in /etc/apparmor.d/*bwrap* /etc/apparmor.d/unprivileged_userns; do [ -f "$f" ] && { echo "== $f"; cat "$f"; }; done
+          sudo aa-status 2>&1 | grep -i -E 'bwrap|userns|profiles are' || true
+          apparmor_parser --version | head -1 || true
+      - name: Current factory step (reproduce)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          command -v bwrap >/dev/null 2>&1 || sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo tee /etc/apparmor.d/local-bwrap <<"EOF"
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile local-bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            # Site-specific additions and overrides. See local/README for details.
+            include if exists <local/bwrap>
+          }
+          EOF
+          sudo systemctl reload apparmor
+          sudo aa-status 2>&1 | grep -i bwrap || echo "local-bwrap not loaded"
+          bwrap --unshare-user --bind / / true && echo "CURRENT STEP: PASS"
+      - name: Candidate A - load profile with apparmor_parser
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          sudo apparmor_parser -r -W /etc/apparmor.d/local-bwrap
+          sudo aa-status 2>&1 | grep -i bwrap || echo "local-bwrap not loaded"
+          bwrap --unshare-user --bind / / true && echo "CANDIDATE A: PASS"
+      - name: Candidate B - disable restriction sysctl
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-user --bind / / true && echo "CANDIDATE B: PASS"
